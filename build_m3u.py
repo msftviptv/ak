@@ -5,28 +5,24 @@ from urllib.parse import quote
 from bs4 import BeautifulSoup
 from curl_cffi import requests as creq
 
-# ================== الإعدادات (تم التوسيع ليشمل كل الأقسام والسنوات) ==================
+# ================== الإعدادات (تم تصحيح معرفات الأقسام) ==================
 BASE = "https://akwam.ss"
 WORKER_BASE = "https://ak.gergesa06.workers.dev/?url="
 
-# كل الأقسام الرئيسية
+# معرفات الأقسام الصحيحة من الموقع
+SECTION_IDS = {
+    "عربي": 29,
+    "اجنبي": 30,
+    "هندي": 31,
+    "تركي": 32,
+    "اسيوي": 33,
+}
+
 MOVIE_SECTIONS = ["عربي", "اجنبي", "هندي", "تركي", "اسيوي"]
 SERIES_SECTIONS = ["عربي", "اجنبي", "هندي", "تركي", "اسيوي"]
-
-# كل السنوات من 2028 لحد 1925
 YEARS = list(range(2028, 1924, -1))
-
-# عدد الصفحات لكل قسم/سنة (خليها 1 عشان الوقت، وزودها لو عايز محتوى أعمق)
 MAX_PAGES = 1
-# ====================================================================================
-SECTION_SLUG = {
-    "عربي": "arabic",
-    "اجنبي": "foreign",
-    "هندي": "indian",
-    "تركي": "turkish",
-    "اسيوي": "asian",
-    "انمي": "anime",
-}
+# =======================================================================
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -71,28 +67,23 @@ def extract_links(html, pattern):
 
 def get_catalog_links(section_ar, year, kind):
     """kind: 'movies' or 'series'"""
-    slug = SECTION_SLUG.get(section_ar, section_ar)
-    pattern = r"/watch/\d+/\d+" if kind == "movies" else r"/series/\d+"
-    all_links = []
+    section_id = SECTION_IDS.get(section_ar)
+    if not section_id:
+        return []
 
+    # البناء الصحيح للرابط
+    url = f"{BASE}/{kind}?section={section_id}&category=0&rating=0&year={year}"
+    pattern = r"/watch/\d+/\d+" if kind == "movies" else r"/series/\d+"
+
+    all_links = []
     for page in range(1, MAX_PAGES + 1):
-        urls_to_try = [
-            f"{BASE}/{kind}?section={slug}&year={year}&page={page}",
-            f"{BASE}/{kind}?category={slug}&year={year}&page={page}",
-            f"{BASE}/{kind}?section={quote(section_ar)}&year={year}&page={page}",
-        ]
-        html = ""
-        for u in urls_to_try:
-            html = fetch(u)
-            if html and re.search(pattern, html):
-                break
+        page_url = url + f"&page={page}" if page > 1 else url
+        html = fetch(page_url)
         if not html:
             break
-
         links = extract_links(html, pattern)
         if not links:
             break
-
         all_links.extend(links)
         time.sleep(0.3)
 
@@ -106,18 +97,15 @@ def scrape_movie(movie_url, fallback_title):
 
 
 def scrape_series_episodes(series_url):
-    """يرجع: (اسم المسلسل من h1, [(اسم الحلقة, رابطها), ...])"""
     html = fetch(series_url)
     if not html:
         return "", []
 
     main_title = get_h1(html)
     soup = BeautifulSoup(html, "html.parser")
-
     episodes = []
     seen_eps = set()
 
-    # 1) حلقات الصفحة نفسها
     for a in soup.select("a[href]"):
         href = a["href"]
         if re.search(r"/episode/\d+", href):
@@ -126,7 +114,7 @@ def scrape_series_episodes(series_url):
                 seen_eps.add(full)
                 episodes.append((clean_text(a.get_text()), full))
 
-    # 2) لو فيه أجزاء/مواسم تانية (روابط /series/ مختلفة)
+    # البحث عن أجزاء/مواسم أخرى
     parts = []
     for a in soup.select("a[href]"):
         href = a["href"]
@@ -200,7 +188,6 @@ def main():
                     if ep_url in seen_urls:
                         continue
                     seen_urls.add(ep_url)
-                    # نجيب اسم الحلقة من h1 بتاع صفحة الحلقة
                     ep_html = fetch(ep_url)
                     ep_h1 = get_h1(ep_html)
                     if ep_h1:
