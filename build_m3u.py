@@ -9,7 +9,7 @@ WORKER_BASE = "https://ak.gergesa06.workers.dev/?url="
 SECTION_IDS = {"عربي": 29, "اجنبي": 30, "هندي": 31, "تركي": 32, "اسيوي": 33}
 MOVIE_SECTIONS = ["عربي", "اجنبي", "هندي", "تركي", "اسيوي"]
 SERIES_SECTIONS = ["عربي", "اجنبي", "هندي", "تركي", "اسيوي"]
-YEARS = list(range(2026, 2025, -1))
+YEARS = [2026, 2025]
 MAX_PAGES = 1
 
 def clean_text(t):
