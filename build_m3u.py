@@ -1,88 +1,75 @@
-import os
 import re
 import time
 from urllib.parse import quote
 from bs4 import BeautifulSoup
-from curl_cffi import requests as creq
+from playwright.sync_api import sync_playwright
 
-# ================== الإعدادات (تم تصحيح معرفات الأقسام) ==================
 BASE = "https://akwam.ss"
 WORKER_BASE = "https://ak.gergesa06.workers.dev/?url="
 
-# معرفات الأقسام الصحيحة من الموقع
-SECTION_IDS = {
-    "عربي": 29,
-    "اجنبي": 30,
-    "هندي": 31,
-    "تركي": 32,
-    "اسيوي": 33,
-}
-
+SECTION_IDS = {"عربي": 29, "اجنبي": 30, "هندي": 31, "تركي": 32, "اسيوي": 33}
 MOVIE_SECTIONS = ["عربي", "اجنبي", "هندي", "تركي", "اسيوي"]
 SERIES_SECTIONS = ["عربي", "اجنبي", "هندي", "تركي", "اسيوي"]
 YEARS = list(range(2028, 1924, -1))
 MAX_PAGES = 1
-# =======================================================================
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept-Language": "ar,en;q=0.9",
-}
-
-
-def fetch(url):
-    try:
-        r = creq.get(url, impersonate="chrome", headers=HEADERS, timeout=30)
-        if r.status_code == 200:
-            return r.text
-        print(f"   ⚠️ كود {r.status_code}: {url}")
-    except Exception as e:
-        print(f"   ❌ فشل جلب {url}: {e}")
-    return ""
 
 
 def clean_text(t):
     return " ".join(t.split()).strip() if t else ""
 
 
-def get_h1(html):
-    soup = BeautifulSoup(html, "html.parser")
-    h1 = soup.find("h1")
-    return clean_text(h1.get_text(" ", strip=True)) if h1 else ""
+def get_h1(page):
+    try:
+        return clean_text(page.locator("h1").first.inner_text(timeout=5000))
+    except Exception:
+        return ""
 
 
-def extract_links(html, pattern):
-    soup = BeautifulSoup(html, "html.parser")
-    out = []
-    seen = set()
-    for a in soup.select("a[href]"):
-        href = a["href"]
-        if re.search(pattern, href):
-            full = href if href.startswith("http") else BASE + href
-            if full not in seen:
-                seen.add(full)
-                out.append((clean_text(a.get_text()), full))
+def extract_links(page, pattern):
+    links = page.eval_on_selector_all(
+        "a[href]",
+        "els => els.map(e => ({href: e.href, text: (e.innerText || '').trim()}))"
+    )
+    out, seen = [], set()
+    for item in links:
+        href = item["href"]
+        if re.search(pattern, href) and href not in seen:
+            seen.add(href)
+            out.append((clean_text(item["text"]), href))
     return out
 
 
-def get_catalog_links(section_ar, year, kind):
-    """kind: 'movies' or 'series'"""
-    section_id = SECTION_IDS.get(section_ar)
-    if not section_id:
+def get_catalog_links(page, section_ar, year, kind):
+    sid = SECTION_IDS.get(section_ar)
+    if not sid:
         return []
 
-    # البناء الصحيح للرابط
-    url = f"{BASE}/{kind}?section={section_id}&category=0&rating=0&year={year}"
+    url = f"{BASE}/{kind}?section={sid}&category=0&rating=0&year={year}"
     pattern = r"/watch/\d+/\d+" if kind == "movies" else r"/series/\d+"
-
     all_links = []
-    for page in range(1, MAX_PAGES + 1):
-        page_url = url + f"&page={page}" if page > 1 else url
-        html = fetch(page_url)
-        if not html:
-            break
-        links = extract_links(html, pattern)
+
+    for p in range(1, MAX_PAGES + 1):
+        page_url = f"{url}&page={p}" if p > 1 else url
+        try:
+            resp = page.goto(page_url, wait_until="networkidle", timeout=40000)
+            status = resp.status if resp else "N/A"
+            print(f"   🔎 {page_url} -> HTTP {status}")
+            time.sleep(1)
+        except Exception as e:
+            print(f"   ⚠️ فشل فتح {page_url}: {e}")
+            continue
+
+        links = extract_links(page, pattern)
+        print(f"      روابط مستخرجة: {len(links)}")
         if not links:
+            # طباعة جزء من الصفحة للتشخيص
+            try:
+                content_len = len(page.content())
+                print(f"      طول الصفحة: {content_len} حرف")
+                title = page.title()
+                print(f"      عنوان الصفحة: {title}")
+            except Exception:
+                pass
             break
         all_links.extend(links)
         time.sleep(0.3)
@@ -90,54 +77,49 @@ def get_catalog_links(section_ar, year, kind):
     return all_links
 
 
-def scrape_movie(movie_url, fallback_title):
-    html = fetch(movie_url)
-    title = get_h1(html) or fallback_title or "فيلم"
+def scrape_movie(page, movie_url, fallback_title):
+    try:
+        page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(0.5)
+        title = get_h1(page) or fallback_title or "فيلم"
+    except Exception:
+        title = fallback_title or "فيلم"
     return clean_text(title)
 
 
-def scrape_series_episodes(series_url):
-    html = fetch(series_url)
-    if not html:
+def scrape_series_episodes(page, series_url):
+    try:
+        page.goto(series_url, wait_until="networkidle", timeout=40000)
+        time.sleep(1)
+    except Exception as e:
+        print(f"   ⚠️ فشل فتح المسلسل {series_url}: {e}")
         return "", []
 
-    main_title = get_h1(html)
-    soup = BeautifulSoup(html, "html.parser")
-    episodes = []
-    seen_eps = set()
+    main_title = get_h1(page)
+    episodes, seen_eps = [], set()
 
-    for a in soup.select("a[href]"):
-        href = a["href"]
-        if re.search(r"/episode/\d+", href):
-            full = href if href.startswith("http") else BASE + href
-            if full not in seen_eps:
-                seen_eps.add(full)
-                episodes.append((clean_text(a.get_text()), full))
+    for ep_title, ep_url in extract_links(page, r"/episode/\d+"):
+        if ep_url not in seen_eps:
+            seen_eps.add(ep_url)
+            episodes.append((ep_title, ep_url))
 
-    # البحث عن أجزاء/مواسم أخرى
-    parts = []
-    for a in soup.select("a[href]"):
-        href = a["href"]
-        if re.search(r"/series/\d+", href):
-            full = href if href.startswith("http") else BASE + href
-            if full.rstrip("/") != series_url.rstrip("/") and full not in parts:
-                txt = clean_text(a.get_text())
-                if "الموسم" in txt or "الجزء" in txt or "موسم" in txt:
-                    parts.append(full)
+    # أجزاء/مواسم أخرى
+    all_hrefs = page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")
+    parts = [h for h in all_hrefs
+             if re.search(r"/series/\d+", h) and h.rstrip("/") != series_url.rstrip("/")]
+    parts = list(dict.fromkeys(parts))[:5]
 
-    for part_url in parts[:5]:
-        p_html = fetch(part_url)
-        if not p_html:
+    for part_url in parts:
+        try:
+            page.goto(part_url, wait_until="networkidle", timeout=30000)
+            time.sleep(1)
+            p_title = get_h1(page) or ""
+            for ep_title, ep_url in extract_links(page, r"/episode/\d+"):
+                if ep_url not in seen_eps:
+                    seen_eps.add(ep_url)
+                    episodes.append((f"{p_title} - {ep_title}".strip(" -"), ep_url))
+        except Exception:
             continue
-        p_title = get_h1(p_html) or ""
-        p_soup = BeautifulSoup(p_html, "html.parser")
-        for a in p_soup.select("a[href]"):
-            href = a["href"]
-            if re.search(r"/episode/\d+", href):
-                full = href if href.startswith("http") else BASE + href
-                if full not in seen_eps:
-                    seen_eps.add(full)
-                    episodes.append((f"{p_title} - {clean_text(a.get_text())}", full))
 
     return main_title, episodes
 
@@ -145,58 +127,66 @@ def scrape_series_episodes(series_url):
 def build_m3u(items, filename="akwam.m3u"):
     lines = ["#EXTM3U"]
     for title, group, watch_url in items:
-        stream_url = WORKER_BASE + quote(watch_url, safe="")
+        stream = WORKER_BASE + quote(watch_url, safe="")
         lines.append(f'#EXTINF:-1 tvg-name="{title}" group-title="{group}",{title}')
-        lines.append(stream_url)
+        lines.append(stream)
     with open(filename, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     print(f"✅ تم إنشاء {filename} بعدد {len(items)} عنصر")
 
 
 def main():
-    items = []
-    seen_urls = set()
+    items, seen_urls = [], set()
 
-    # ---------- الأفلام ----------
-    for section in MOVIE_SECTIONS:
-        for year in YEARS:
-            group = f"أفلام {section} {year}"
-            print(f"🎬 جلب {group} ...")
-            links = get_catalog_links(section, year, "movies")
-            print(f"   لقينا {len(links)} فيلم")
-            for fallback_title, movie_url in links:
-                if movie_url in seen_urls:
-                    continue
-                seen_urls.add(movie_url)
-                title = scrape_movie(movie_url, fallback_title)
-                items.append((title, group, movie_url))
-                time.sleep(0.2)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
 
-    # ---------- المسلسلات ----------
-    for section in SERIES_SECTIONS:
-        for year in YEARS:
-            group = f"مسلسلات {section} {year}"
-            print(f"📺 جلب {group} ...")
-            links = get_catalog_links(section, year, "series")
-            print(f"   لقينا {len(links)} مسلسل")
-            for fallback_title, series_url in links:
-                series_title, episodes = scrape_series_episodes(series_url)
-                if not series_title:
-                    series_title = fallback_title or "مسلسل"
-                print(f"   - {series_title}: {len(episodes)} حلقة")
-                for ep_title, ep_url in episodes:
-                    if ep_url in seen_urls:
+        # الأفلام
+        for section in MOVIE_SECTIONS:
+            for year in YEARS:
+                group = f"أفلام {section} {year}"
+                print(f"🎬 جلب {group} ...")
+                links = get_catalog_links(page, section, year, "movies")
+                print(f"   لقينا {len(links)} فيلم")
+                for fallback_title, movie_url in links:
+                    if movie_url in seen_urls:
                         continue
-                    seen_urls.add(ep_url)
-                    ep_html = fetch(ep_url)
-                    ep_h1 = get_h1(ep_html)
-                    if ep_h1:
-                        full_title = ep_h1 if series_title in ep_h1 else f"{series_title} - {ep_h1}"
-                    else:
-                        full_title = f"{series_title} - {ep_title or 'حلقة'}"
-                    items.append((clean_text(full_title), group, ep_url))
+                    seen_urls.add(movie_url)
+                    title = scrape_movie(page, movie_url, fallback_title)
+                    items.append((title, group, movie_url))
                     time.sleep(0.2)
-                time.sleep(0.3)
+
+        # المسلسلات
+        for section in SERIES_SECTIONS:
+            for year in YEARS:
+                group = f"مسلسلات {section} {year}"
+                print(f"📺 جلب {group} ...")
+                links = get_catalog_links(page, section, year, "series")
+                print(f"   لقينا {len(links)} مسلسل")
+                for fallback_title, series_url in links:
+                    series_title, episodes = scrape_series_episodes(page, series_url)
+                    if not series_title:
+                        series_title = fallback_title or "مسلسل"
+                    print(f"   - {series_title}: {len(episodes)} حلقة")
+                    for ep_title, ep_url in episodes:
+                        if ep_url in seen_urls:
+                            continue
+                        seen_urls.add(ep_url)
+                        ep_h1 = ""
+                        try:
+                            page.goto(ep_url, wait_until="domcontentloaded", timeout=20000)
+                            time.sleep(0.3)
+                            ep_h1 = get_h1(page)
+                        except Exception:
+                            pass
+                        full_title = (ep_h1 if ep_h1 and series_title in ep_h1
+                                      else f"{series_title} - {ep_h1 or ep_title or 'حلقة'}")
+                        items.append((clean_text(full_title), group, ep_url))
+                        time.sleep(0.2)
+                    time.sleep(0.3)
+
+        browser.close()
 
     build_m3u(items)
 
